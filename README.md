@@ -40,6 +40,64 @@ Configurable variables: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SC
 | :--- | :--- | :--- |
 | [examples/baremetal_blink.c](examples/baremetal_blink.c) | Bare-metal GPIO blink with a busy-wait loop. | `PC.12` (active-low LED) |
 | [examples/oscilloscope.c](examples/oscilloscope.c) | Standalone 32-sample ping-pong ADC + PDMA oscilloscope triggered by `PWMA CH0` at 1 kHz (50% duty cycle, output enabled on `PA.12`), streaming ASCII samples over `UART1` (8N1, `115384` bps). | `PA.6` (`ADC6`), `PA.12` (`PWM0`), `PB.4`/`PB.5` (`UART1`), `PDMA0`/`PDMA1`, `PC.12` |
+| [examples/supervised_note_main.c](examples/supervised_note_main.c) | FreeRTOS `Timer0`-driven `ADC7` telemetry node streaming `seq=<seq_id>,ts=<timestamp>,val=<sample>` frames over `UART1`, with `UART1` RX interrupt + ring-buffer CLI (`on`, `off`, `rate <ms>`) and mutex-protected runtime config. | `PA.7` (`ADC7`), `TIMER0`, `PB.4`/`PB.5` (`UART1`), `PC.12` |
+
+---
+
+## Supervisor Node Telemetry Design (`supervised_note_main.c`)
+
+![Supervisor Node Telemetry Architecture](docs/supervised_node_architecture.jpg)
+
+1. **System & Peripheral Configuration (`main()`):**
+   - `SYS_Clock_Init()` configures the ARM Cortex-M0 core to run at **48 MHz** from the 12 MHz HXT via PLL.
+   - `GPIO_Init()` configures `PC.12` as push-pull output, and `UART1_Init()` configures `PB.4`/`PB.5` at **115384 bps** (8N1, `48 MHz / (16 * (24 + 2))`).
+   - `ADC_Init()` enables the ADC clock (`48 MHz PLL / 24 = 2 MHz` via `CLK->CLKDIV[23:16] = 23`), routes `PA.7` to `ADC7`, disables the digital input path (`PA->OFFD[23]`), sets Input mode (`PA->PMD[15:14] = 00`), and enables `ADC->ADCR` in Single mode.
+   - `main()` creates `xConfigMutex` (`xSemaphoreCreateMutex()`), creates `sensorTask` (priority 1) and `commandTask` (priority 2), and starts the FreeRTOS scheduler.
+2. **10 ms Periodic Wakeup (`Timer0` & `TMR0_IRQHandler`):**
+   - `sensorTask` initializes `Timer0` (`48 MHz / (47 + 1) = 1 MHz` tick, `TCMPR = 10000` -> **10 ms** periodic interrupt) and blocks on `ulTaskNotifyTake(pdTRUE, portMAX_DELAY)`.
+   - Every 10 ms (or the configured `rate_ms`), `TMR0_IRQHandler()` clears `TIMER0->TISR` and wakes `sensorTask` via `vTaskNotifyGiveFromISR()` + `portYIELD_FROM_ISR()`.
+3. **Sample, Format & Stream (`sensorTask` → `ADC` → `UART1`):**
+   - On wakeup, `sensorTask` locks `xConfigMutex` only to copy `g_cfg` (`{streaming, rate_ms}`) into a local struct, unlocks immediately, and skips ADC/UART if `!streaming`.
+   - When streaming is enabled, `sensorTask` starts a conversion (`ADC->ADCR |= (1 << 11)`), polls `ADC->ADSR[0]` (`ADF`), clears `ADF`, and reads the 12-bit sample from `ADC->ADDR[7] & 0xFFFUL`.
+   - It reads the FreeRTOS tick timestamp (`xTaskGetTickCount()`), increments a 16-bit `seq_id`, formats `seq=<seq_id>,ts=<timestamp>,val=<sample>\r\n`, and transmits it over `UART1` outside the lock for verification with `host/check_telemetry.py`.
+4. **UART1 RX Ring Buffer & Command Task (`UART1_IRQHandler` → `rx_buffer` → `commandTask`):**
+   - `UART1_IRQHandler()` drains `UART1->RBR` while `!(UART1->FSR & (1 << 14))`, pushes bytes into the 64-byte lock-free SPSC ring buffer (`rx_buffer[64]`, `rx_head`, `rx_tail`), and wakes `commandTask` via `vTaskNotifyGiveFromISR()`.
+   - `commandTask` (priority 2) pops bytes with `rx_pop()`, echoes them over `UART1`, and on `\r`/`\n` updates `g_cfg` under `xConfigMutex`:
+     - `on` / `ON`: enables `g_cfg.streaming = true`
+     - `off` / `OFF`: sets `g_cfg.streaming = false` (pauses ADC conversion + UART telemetry)
+     - `rate <ms>` (`1`–`10000`): updates `g_cfg.rate_ms` and reconfigures `TIMER0->TCMPR = new_rate * 1000UL`
+
+### Build & Telemetry Verification
+
+```sh
+make EXAMPLE=supervised_note_main flash
+python3 host/check_telemetry.py --port /dev/cu.usbserial-1140
+```
+
+```text
+Listening on /dev/cu.usbserial-1140 at 115200 baud for 120 s (Ctrl+C to stop early)...
+[ 10.0s] frames=1002 last_seq=7692 dropped=0
+[ 20.0s] frames=2003 last_seq=8693 dropped=0
+[ 30.0s] frames=3004 last_seq=9694 dropped=0
+[ 40.0s] frames=4005 last_seq=10695 dropped=0
+[ 50.0s] frames=5006 last_seq=11696 dropped=0
+[ 60.1s] frames=6007 last_seq=12697 dropped=0
+[ 70.1s] frames=7008 last_seq=13698 dropped=0
+[ 80.1s] frames=8009 last_seq=14699 dropped=0
+[ 90.1s] frames=9010 last_seq=15700 dropped=0
+[100.1s] frames=10011 last_seq=16701 dropped=0
+[110.1s] frames=11012 last_seq=17702 dropped=0
+
+--- Telemetry Continuity Summary ---
+Elapsed time    : 120.0 s
+Frames received : 12001
+Seq range       : 6691 -> 18691
+Timestamp range : 66920 -> 186920 ticks
+Sample range    : 0 .. 0
+Dropped frames  : 0
+Malformed lines : 0
+RESULT: PASS (zero dropped frames)
+```
 
 ---
 
@@ -69,8 +127,9 @@ Configurable variables: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SC
 ├── Makefile                    # Clang + arm-none-eabi-ld + OpenOCD build/flash rules
 ├── LICENSE                     # Project license
 ├── include/                    # FreeRTOSConfig.h, scope.h, bit_ops.h, freestanding headers
+├── docs/                       # Architecture diagrams
 ├── drivers/                    # Reusable NUC140 peripheral drivers (scope.c)
-├── examples/                   # baremetal_blink.c, oscilloscope.c
+├── examples/                   # baremetal_blink.c, oscilloscope.c, supervised_note_main.c
 ├── rtos/                       # Trimmed FreeRTOS kernel (ARM_CM0) + freertos_support.c
 ├── startup/                    # startup_support.c
 ├── host/

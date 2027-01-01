@@ -1,9 +1,44 @@
 #include "NUC100Series.h"
 #include "FreeRTOS.h"
+#include "portmacro.h"
+#include "projdefs.h"
 #include "task.h"
+#include "string.h"
+#include <stdbool.h>
+#include "semphr.h"
+
+typedef struct {
+    bool streaming;
+    uint32_t rate_ms;
+} telemetry_cfg_t;
+
+static telemetry_cfg_t g_cfg = { true, 10UL };
+static SemaphoreHandle_t xConfigMutex = NULL;
+
+/* defined the RX buffer to get the command */
+#define RX_BUF_MASK 63
+#define RX_BUF_SIZE 64
+
+static volatile uint8_t rx_buffer[RX_BUF_SIZE];
+static volatile uint32_t rx_head = 0;
+static volatile uint32_t rx_tail = 0;
+
+/** Pop one byte from the SPSC RX ring buffer; returns false when empty. */
+static inline bool rx_pop(uint8_t *ch)
+{
+    if (rx_head == rx_tail)
+    {
+        return false;
+    }
+
+    *ch = rx_buffer[rx_tail];
+    rx_tail = (rx_tail + 1U) & RX_BUF_MASK;
+    return true;
+}
 
 //Direct Task Notification
 static TaskHandle_t xTimerSensor = NULL;
+static TaskHandle_t xUartCommand = NULL;
 
 
 //Configure Clock to generate a 48 MHz Clock
@@ -55,6 +90,31 @@ void GPIO_Init()
     SYS -> REGWRPROT = 0x00;
 }
 
+void UART1_IRQHandler()
+{
+    BaseType_t xHighPriorityTaskWoken = pdFALSE;
+    if(UART1 -> ISR & (0x01 << 0))
+    {
+        while(!(UART1 -> FSR & (0x01UL << 14)))
+        {
+            uint8_t ch  = (uint8_t) UART1 -> RBR ;
+            uint32_t next_head = (rx_head + 1U) & RX_BUF_MASK;
+            if( next_head != rx_tail )
+            {
+                rx_buffer[rx_head] = ch;
+                rx_head = next_head;
+            }
+        }
+
+        //Wake Up the Command Task
+        if(xUartCommand != NULL)
+        {
+            vTaskNotifyGiveFromISR(xUartCommand,&xHighPriorityTaskWoken);
+            portYIELD_FROM_ISR(xHighPriorityTaskWoken);
+        }
+    }
+}
+
 void UART1_Init()
 {
     //Unlock system registers
@@ -84,6 +144,12 @@ void UART1_Init()
 
     //Configure Baud Rate as 115200
     UART1 -> BAUD = 24UL;
+
+    //Enable Receive Data Available Interrupt
+    UART1 -> IER = (0x01UL << 0);
+
+    NVIC_ClearPendingIRQ(UART1_IRQn);
+    NVIC_EnableIRQ(UART1_IRQn);
 }
 
 void UART1_SendChar(uint8_t ch)
@@ -229,11 +295,18 @@ void sensorTask(void *pvParameters)
 {
     (void) pvParameters;
     uint16_t seq_id = 0;
+    telemetry_cfg_t ceg;
     Timer0_Init();
     for(;;)
     {
         if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY) > 0UL)
         {
+            xSemaphoreTake(xConfigMutex,portMAX_DELAY);
+            ceg = g_cfg;
+            xSemaphoreGive(xConfigMutex);
+
+            if(!ceg.streaming) continue;
+
             ADC -> ADCR |= (0x01UL << 11);               /* ADST = 1 */
             while (!(ADC -> ADSR & (0x01UL << 0)));      /* Wait for ADF */
             ADC -> ADSR = (0x01UL << 0);                 /* Clear ADF (W1C) */
@@ -253,6 +326,102 @@ void sensorTask(void *pvParameters)
     }
 }
 
+static bool str_eq(const char *a, const char *b)
+{
+    while (*a && (*a == *b))
+    {
+        a++;
+        b++;
+    }
+    return (*a == *b);
+}
+
+static bool parse_rate_cmd(const char *cmd, uint32_t *out_ms)
+{
+    const char prefix[] = "rate ";
+    for (uint32_t i = 0; i < 5UL; i++)
+    {
+        if (cmd[i] != prefix[i])
+            return false;
+    }
+
+    const char *p = cmd + 5;
+    if (*p < '0' || *p > '9')
+        return false;
+
+    uint32_t val = 0;
+    while (*p >= '0' && *p <= '9')
+    {
+        val = (val * 10UL) + (uint32_t)(*p - '0');
+        if (val > 10000UL)
+            return false;
+        p++;
+    }
+
+    if (*p != '\0' || val == 0UL)
+        return false;
+
+    *out_ms = val;
+    return true;
+}
+
+void commandTask(void *pvParameters)
+{
+    (void) pvParameters;
+    char cmd_buf[32];
+    uint8_t cmd_len = 0;
+    uint8_t ch;
+
+    for (;;)
+    {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        while (rx_pop(&ch))
+        {
+            UART1_SendChar(ch);
+
+            if (ch != '\r' && ch != '\n')
+            {
+                if (cmd_len < sizeof(cmd_buf) - 1U)
+                    cmd_buf[cmd_len++] = (char)ch;
+                continue;
+            }
+
+            if (cmd_len == 0U)
+                continue;
+
+            cmd_buf[cmd_len] = '\0';
+            cmd_len = 0U;
+            UART1_SendString("\r\n");
+
+            uint32_t new_rate = 0;
+            if (str_eq(cmd_buf, "on") || str_eq(cmd_buf, "ON"))
+            {
+                xSemaphoreTake(xConfigMutex, portMAX_DELAY);
+                g_cfg.streaming = true;
+                xSemaphoreGive(xConfigMutex);
+            }
+            else if (str_eq(cmd_buf, "off") || str_eq(cmd_buf, "OFF"))
+            {
+                xSemaphoreTake(xConfigMutex, portMAX_DELAY);
+                g_cfg.streaming = false;
+                xSemaphoreGive(xConfigMutex);
+            }
+            else if (parse_rate_cmd(cmd_buf, &new_rate))
+            {
+                xSemaphoreTake(xConfigMutex, portMAX_DELAY);
+                g_cfg.rate_ms = new_rate;
+                xSemaphoreGive(xConfigMutex);
+
+                TIMER0 -> TCSR = (0x01UL << 26);
+                while (TIMER0 -> TCSR & (0x01UL << 26));
+                TIMER0 -> TCMPR = new_rate * 1000UL;
+                TIMER0 -> TCSR = (47UL << 0) | (0x01UL << 29) | (0x01UL << 27) | (0x01UL << 30);
+            }
+        }
+    }
+}
+
 
 int main(void)
 {
@@ -261,8 +430,12 @@ int main(void)
     UART1_Init();
     ADC_Init();
 
+    xConfigMutex = xSemaphoreCreateMutex();
+
     //FreeRTOS Task Creation
     xTaskCreate(sensorTask,"sensorTask",128,NULL,1,&xTimerSensor);
+    
+    xTaskCreate(commandTask,"commandTask",128,NULL,2,&xUartCommand);
 
     //FreeRTOS Run
     vTaskStartScheduler();
