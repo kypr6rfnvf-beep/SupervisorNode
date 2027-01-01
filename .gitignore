@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+
+# Generated tooling / IDE metadata
+compile_commands.json
+.cache/
+.vscode/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# OS and Office temp files
+.DS_Store
+~$*
