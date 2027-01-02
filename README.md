@@ -53,6 +53,7 @@ Overrides: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SCOPE` (`0`/`1`
   - `on` / `ON` — resume streaming
   - `off` / `OFF` — pause ADC + UART telemetry
   - `rate <ms>` (`1`–`10000`) — update `TIMER0->TCMPR = new_rate * 1000UL`
+  - `hang` / `HANG` — fault-injection lockup (`for (;;) {}`) to trigger WDT reset recovery
 
 ### 4. Watchdog Supervisor (`watchdogTask` → `WDT`)
 
@@ -62,7 +63,9 @@ Overrides: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SCOPE` (`0`/`1`
 - **Supervisor Loop (`watchdogTask`):** Wakes every **`150 ms`**. Only calls `WDT_Kick()` if both `WDT_BIT_SENSOR` and `WDT_BIT_CMD` are set in `g_wdt_heartbeats`, then clears `g_wdt_heartbeats = 0`.
 - **Fail-Safe:** If either task hangs or deadlocks on `xConfigMutex`, `WDT_Kick()` is withheld and the NUC140 resets cleanly.
 
-### 5. Telemetry Verification (120 s Run)
+### 5. Telemetry & Fault-Recovery Verification
+
+**120 s Continuity Run:**
 
 ```sh
 make EXAMPLE=supervised_note_main flash
@@ -79,6 +82,18 @@ Sample range    : 0 .. 0
 Dropped frames  : 0
 Malformed lines : 0
 RESULT: PASS (zero dropped frames)
+```
+
+**WDT Fault-Injection Recovery (`HANG` via UART1):**
+
+```text
+seq=280,ts=2810,val=570
+seq=281,ts=2820,val=570
+seq=282,ts=2830,val=570
+HANG
+
+[BOOT] WDT reset detected
+seq=0,ts=10,val=570
 ```
 
 ---

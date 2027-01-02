@@ -329,7 +329,7 @@ void sensorTask(void *pvParameters)
         while (!(ADC -> ADSR & (0x01UL << 0)));      /* Wait for ADF */
         ADC -> ADSR = (0x01UL << 0);                 /* Clear ADF (W1C) */
         uint32_t sampled_value = ADC -> ADDR[7] & 0xFFFUL;
-        
+
         uint32_t ts = (uint32_t)xTaskGetTickCount();
 
         UART1_SendString("seq=");
@@ -433,6 +433,13 @@ void commandTask(void *pvParameters)
                 while (TIMER0 -> TCSR & (0x01UL << 26));
                 TIMER0 -> TCMPR = new_rate * 1000UL;
                 TIMER0 -> TCSR = (47UL << 0) | (0x01UL << 29) | (0x01UL << 27) | (0x01UL << 30);
+            }
+            else if(str_eq(cmd_buf,"hang") || str_eq(cmd_buf,"HANG"))
+            {
+                for(;;)
+                {
+
+                }
             }
         }
 
