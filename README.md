@@ -53,6 +53,7 @@ Overrides: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SCOPE` (`0`/`1`
   - `on` / `ON` — resume streaming
   - `off` / `OFF` — pause ADC + UART telemetry
   - `rate <ms>` (`1`–`10000`) — update `TIMER0->TCMPR = new_rate * 1000UL`
+  - `status` / `STATUS` — print per-task stack high-water marks (words) and FreeRTOS heap (`free` / `min` bytes)
   - `hang` / `HANG` — fault-injection lockup (`for (;;) {}`) to trigger WDT reset recovery
 
 ### 4. Watchdog Supervisor (`watchdogTask` → `WDT`)
@@ -95,6 +96,19 @@ HANG
 [BOOT] WDT reset detected
 seq=0,ts=10,val=570
 ```
+
+**Stack High-Water Mark & Heap Telemetry (`STATUS` via UART1):**
+
+```text
+[MEM] stack_free_w: sensor=88 cmd=72 wdt=98 | heap_B: free=1800 min=1800
+seq=1580,ts=15811,val=570
+seq=1581,ts=15820,val=566
+seq=1582,ts=15830,val=566
+seq=1583,ts=15840,val=566
+```
+
+- Stack margins (out of `128` words / `512 B` per task): `sensor` `88` words (`352 B` free), `cmd` `72` words (`288 B` free), `wdt` `98` words (`392 B` free).
+- Heap (`4096 B` total): `1800 B` free, `min == free` (zero runtime leaks/fragmentation).
 
 ---
 

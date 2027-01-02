@@ -55,6 +55,7 @@ static inline bool rx_pop(uint8_t *ch)
 //Direct Task Notification
 static TaskHandle_t xTimerSensor = NULL;
 static TaskHandle_t xUartCommand = NULL;
+static TaskHandle_t xWatchdogTask = NULL;
 
 
 //Configure Clock to generate a 48 MHz Clock
@@ -441,6 +442,26 @@ void commandTask(void *pvParameters)
 
                 }
             }
+            else if(str_eq(cmd_buf,"status") || str_eq(cmd_buf,"STATUS"))
+            {
+                UBaseType_t s_hwm = uxTaskGetStackHighWaterMark(xTimerSensor);
+                UBaseType_t c_hwm = uxTaskGetStackHighWaterMark(xUartCommand);
+                UBaseType_t w_hwm = uxTaskGetStackHighWaterMark(xWatchdogTask);
+                size_t heap_free  = xPortGetFreeHeapSize();
+                size_t heap_min   = xPortGetMinimumEverFreeHeapSize();
+
+                UART1_SendString("[MEM] stack_free_w: sensor=");
+                UART1_SendInt((uint32_t)s_hwm);
+                UART1_SendString(" cmd=");
+                UART1_SendInt((uint32_t)c_hwm);
+                UART1_SendString(" wdt=");
+                UART1_SendInt((uint32_t)w_hwm);
+                UART1_SendString(" | heap_B: free=");
+                UART1_SendInt((uint32_t)heap_free);
+                UART1_SendString(" min=");
+                UART1_SendInt((uint32_t)heap_min);
+                UART1_SendString("\r\n");
+            }
         }
 
         wdt_report_alive(WDT_BIT_CMD);
@@ -538,7 +559,7 @@ int main(void)
     
     xTaskCreate(commandTask,"commandTask",128,NULL,2,&xUartCommand);
 
-    xTaskCreate(watchdogTask,"watchdogTask",128,NULL,1,NULL);
+    xTaskCreate(watchdogTask,"watchdogTask",128,NULL,1,&xWatchdogTask);
 
     WDT_Init();
 
