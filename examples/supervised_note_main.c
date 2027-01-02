@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include "semphr.h"
 
+
 typedef struct {
     bool streaming;
     uint32_t rate_ms;
@@ -22,6 +23,21 @@ static SemaphoreHandle_t xConfigMutex = NULL;
 static volatile uint8_t rx_buffer[RX_BUF_SIZE];
 static volatile uint32_t rx_head = 0;
 static volatile uint32_t rx_tail = 0;
+
+/* For Watch Dog Timer*/
+
+#define WDT_BIT_SENSOR  (1UL << 0)
+#define WDT_BIT_CMD     (1UL << 1)
+#define WDT_ALL_BITS    (WDT_BIT_SENSOR | WDT_BIT_CMD)
+
+static volatile uint32_t g_wdt_heartbeats = 0;
+
+void wdt_report_alive(uint32_t bit_mask)
+{
+    taskENTER_CRITICAL();
+    g_wdt_heartbeats |= bit_mask;  
+    taskEXIT_CRITICAL();
+}
 
 /** Pop one byte from the SPSC RX ring buffer; returns false when empty. */
 static inline bool rx_pop(uint8_t *ch)
@@ -299,30 +315,30 @@ void sensorTask(void *pvParameters)
     Timer0_Init();
     for(;;)
     {
-        if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY) > 0UL)
-        {
-            xSemaphoreTake(xConfigMutex,portMAX_DELAY);
-            ceg = g_cfg;
-            xSemaphoreGive(xConfigMutex);
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 
-            if(!ceg.streaming) continue;
+        xSemaphoreTake(xConfigMutex, portMAX_DELAY);
+        ceg = g_cfg;
+        xSemaphoreGive(xConfigMutex);
 
-            ADC -> ADCR |= (0x01UL << 11);               /* ADST = 1 */
-            while (!(ADC -> ADSR & (0x01UL << 0)));      /* Wait for ADF */
-            ADC -> ADSR = (0x01UL << 0);                 /* Clear ADF (W1C) */
-            uint32_t sampled_value = ADC -> ADDR[7] & 0xFFFUL;
-            
-            uint32_t ts = (uint32_t)xTaskGetTickCount();
+        wdt_report_alive(WDT_BIT_SENSOR);
 
-            UART1_SendString("seq=");
-            UART1_SendInt((uint32_t)seq_id++);
-            UART1_SendString(",ts=");
-            UART1_SendInt(ts);
-            UART1_SendString(",val=");
-            UART1_SendInt(sampled_value);
-            UART1_SendString("\r\n");
+        if (notified == 0UL || !ceg.streaming) continue;
 
-        }
+        ADC -> ADCR |= (0x01UL << 11);               /* ADST = 1 */
+        while (!(ADC -> ADSR & (0x01UL << 0)));      /* Wait for ADF */
+        ADC -> ADSR = (0x01UL << 0);                 /* Clear ADF (W1C) */
+        uint32_t sampled_value = ADC -> ADDR[7] & 0xFFFUL;
+        
+        uint32_t ts = (uint32_t)xTaskGetTickCount();
+
+        UART1_SendString("seq=");
+        UART1_SendInt((uint32_t)seq_id++);
+        UART1_SendString(",ts=");
+        UART1_SendInt(ts);
+        UART1_SendString(",val=");
+        UART1_SendInt(sampled_value);
+        UART1_SendString("\r\n");
     }
 }
 
@@ -374,7 +390,7 @@ void commandTask(void *pvParameters)
 
     for (;;)
     {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 
         while (rx_pop(&ch))
         {
@@ -419,15 +435,93 @@ void commandTask(void *pvParameters)
                 TIMER0 -> TCSR = (47UL << 0) | (0x01UL << 29) | (0x01UL << 27) | (0x01UL << 30);
             }
         }
+
+        wdt_report_alive(WDT_BIT_CMD);
     }
 }
 
+// Configure Watchdog Timer (~409.6 ms timeout + 1.8 ms reset delay at 10 kHz LIRC)
+void WDT_Init()
+{
+    //Unlock System Registers
+    SYS -> REGWRPROT = 0x59;
+    SYS -> REGWRPROT = 0x16;
+    SYS -> REGWRPROT = 0x88;
+
+    CLK->PWRCON |= (0x01UL << 3);                  // Enable 10 kHz LIRC
+    while (!(CLK->CLKSTATUS & (0x01UL << 3)));     // Wait for LIRC stable
+
+    //Enable the WDT gate Clock
+    CLK -> APBCLK |= (0x01UL << 0);
+
+    //Select 10 KHz Low Frequency Internal Clock
+    CLK -> CLKSEL1 = (CLK -> CLKSEL1 & ~(0x03UL << 0)) | (0x03UL << 0);
+
+    // Set WDT reset delay period to 18 * WDT_CLK (WTRDSEL = 0b10)
+    WDT -> WTCRALT = (0x02UL << 0);
+
+    // Enable WDT (WTE), enable reset on timeout (WTRE), and set timeout to 2^12 * WDT_CLK (WTIS = 0b100)
+    WDT -> WTCR = (0x01UL << 1) | (0x01UL << 7) | (0x04UL << 8);
+
+    //Lock System Registers
+    SYS -> REGWRPROT = 0x00;
+}
+
+void WDT_Kick()
+{
+    taskENTER_CRITICAL();
+    //Unlock system Registers
+    SYS -> REGWRPROT = 0x59;
+    SYS -> REGWRPROT = 0x16;
+    SYS -> REGWRPROT = 0x88;
+
+    WDT -> WTCR = (WDT -> WTCR & ~((0x01UL << 5) | (0X01UL << 3) | (0x01UL << 2))) | (0x01UL << 0);
+
+    //Lock System registers
+    SYS -> REGWRPROT = 0x00;
+    taskEXIT_CRITICAL();
+}
+
+void watchdogTask(void *pvParameters)
+{
+    (void) pvParameters;
+
+    for (;;)
+    {
+        vTaskDelay(pdMS_TO_TICKS(150));
+
+        bool all_alive = false;
+        taskENTER_CRITICAL();
+        if ((g_wdt_heartbeats & WDT_ALL_BITS) == WDT_ALL_BITS)
+        {
+            g_wdt_heartbeats = 0;
+            all_alive = true;
+        }
+        taskEXIT_CRITICAL();
+
+        if (all_alive)
+        {
+            WDT_Kick();
+        }
+    }
+}
 
 int main(void)
 {
     SYS_Clock_Init();
     GPIO_Init();
     UART1_Init();
+
+    if (WDT->WTCR & (0x01UL << 2))
+    {
+        UART1_SendString("[BOOT] WDT reset detected\r\n");
+        SYS -> REGWRPROT = 0x59;
+        SYS -> REGWRPROT = 0x16;
+        SYS -> REGWRPROT = 0x88;
+        WDT -> WTCR = (WDT -> WTCR & ~((0x01UL << 5) | (0x01UL << 3))) | (0x01UL << 2);
+        SYS -> REGWRPROT = 0x00;
+    }
+
     ADC_Init();
 
     xConfigMutex = xSemaphoreCreateMutex();
@@ -436,6 +530,10 @@ int main(void)
     xTaskCreate(sensorTask,"sensorTask",128,NULL,1,&xTimerSensor);
     
     xTaskCreate(commandTask,"commandTask",128,NULL,2,&xUartCommand);
+
+    xTaskCreate(watchdogTask,"watchdogTask",128,NULL,1,NULL);
+
+    WDT_Init();
 
     //FreeRTOS Run
     vTaskStartScheduler();
