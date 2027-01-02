@@ -1,80 +1,68 @@
-# SupervisorNode — NUC140 Firmware Base & Tooling
+# SupervisorNode — NUC140 Firmware
 
-Bare-metal and FreeRTOS firmware base, reusable ADC+PDMA oscilloscope driver, and host tooling for the **Nuvoton NUC140** (ARM Cortex-M0 @ 48 MHz PLL from 12 MHz HXT).
+**Target:** Nuvoton NUC140 (ARM Cortex-M0 @ 48 MHz PLL from 12 MHz HXT)  
+**Stack:** Bare-metal + FreeRTOS (`ARM_CM0`, `heap_4`) · `clang` + `arm-none-eabi-ld` + `openocd`  
+**Status:** Telemetry clean, zero dropped frames, hardware watchdog active.
 
 ---
 
-## Build System
+## Build & Flash
 
-The [Makefile](Makefile) compiles with `clang` (`--target=arm-none-eabi -mcpu=cortex-m0 -mthumb -std=c11 -O0`), links with `arm-none-eabi-ld`, and flashes via `openocd` (`interface/nulink.cfg`, `target/numicro.cfg`). It automatically links FreeRTOS when `$(SOURCE)` includes `FreeRTOS.h` (`RTOS=1`) and [drivers/scope.c](drivers/scope.c) when it includes `scope.h` (`SCOPE=1`).
+`Makefile` auto-enables `RTOS=1` when `FreeRTOS.h` is included and `SCOPE=1` when `scope.h` is included.
 
 ```sh
-# Build the default example (EXAMPLE=baremetal_blink)
-make
-
-# Build and flash a specific example or source file
-make EXAMPLE=oscilloscope flash
-make SOURCE=path/to/file.c flash
-
-# Build every example in examples/*.c in parallel
-make all-examples
-
-# Serve the Web Serial Oscilloscope at http://127.0.0.1:8000/
-make scope
-
-# Other targets
-make disasm             # Generate build/<program>.lst disassembly listing
-make compile_commands   # Generate compile_commands.json for clangd/IDE
-make reset              # Reset and run MCU via OpenOCD
-make debug-server       # Start OpenOCD GDB server on :3333
-make clean              # Remove build/
+make                                       # Build default (EXAMPLE=baremetal_blink)
+make EXAMPLE=supervised_note_main flash    # Build & flash SupervisorNode
+make SOURCE=path/to/file.c flash           # Build & flash custom source
+make all-examples                          # Build all examples in parallel
+make scope                                 # Serve Web Serial Oscilloscope (:8000)
 ```
 
-Configurable variables: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SCOPE` (`0`/`1`), `OPT` (default `-O0`), `SWD_SPEED` (default `1000`), and `SCOPE_PORT` (default `8000`).
+Other targets: `disasm`, `compile_commands`, `reset`, `debug-server` (`:3333`), `clean`.  
+Overrides: `EXAMPLE`, `SOURCE`, `EXTRA_SRCS`, `RTOS` (`0`/`1`), `SCOPE` (`0`/`1`), `OPT` (`-O0`), `SWD_SPEED` (`1000`), `SCOPE_PORT` (`8000`).
 
 ---
 
 ## Examples
 
-| Example | Description | Pins / Peripherals |
+| Example | Role | Peripherals / Pins |
 | :--- | :--- | :--- |
-| [examples/baremetal_blink.c](examples/baremetal_blink.c) | Bare-metal GPIO blink with a busy-wait loop. | `PC.12` (active-low LED) |
-| [examples/oscilloscope.c](examples/oscilloscope.c) | Standalone 32-sample ping-pong ADC + PDMA oscilloscope triggered by `PWMA CH0` at 1 kHz (50% duty cycle, output enabled on `PA.12`), streaming ASCII samples over `UART1` (8N1, `115384` bps). | `PA.6` (`ADC6`), `PA.12` (`PWM0`), `PB.4`/`PB.5` (`UART1`), `PDMA0`/`PDMA1`, `PC.12` |
-| [examples/supervised_note_main.c](examples/supervised_note_main.c) | FreeRTOS `Timer0`-driven `ADC7` telemetry node streaming `seq=<seq_id>,ts=<timestamp>,val=<sample>` frames over `UART1`, with `UART1` RX interrupt + ring-buffer CLI (`on`, `off`, `rate <ms>`), mutex-protected runtime config, and `WDT` heartbeat supervisor. | `PA.7` (`ADC7`), `TIMER0`, `PB.4`/`PB.5` (`UART1`), `WDT`, `PC.12` |
+| [examples/baremetal_blink.c](examples/baremetal_blink.c) | Baseline GPIO LED blink. | `PC.12` (active-low LED) |
+| [examples/oscilloscope.c](examples/oscilloscope.c) | 32-sample ping-pong ADC + PDMA scope @ 1 kHz. | `PA.6` (`ADC6`), `PA.12` (`PWM0`), `PB.4`/`PB.5` (`UART1` @ `115384`), `PDMA0`/`1`, `PC.12` |
+| [examples/supervised_note_main.c](examples/supervised_note_main.c) | FreeRTOS `ADC7` telemetry node + `UART1` CLI + `WDT` supervisor. | `PA.7` (`ADC7`), `TIMER0`, `PB.4`/`PB.5` (`UART1`), `WDT`, `PC.12` |
 
 ---
 
-## Supervisor Node Telemetry Design (`supervised_note_main.c`)
+## SupervisorNode Architecture (`supervised_note_main.c`)
 
 ![Supervisor Node Telemetry Architecture](docs/supervised_node_architecture.jpg)
 
-1. **System & Peripheral Configuration (`main()`):**
-   - `SYS_Clock_Init()` configures the ARM Cortex-M0 core to run at **48 MHz** from the 12 MHz HXT via PLL.
-   - `GPIO_Init()` configures `PC.12` as push-pull output, and `UART1_Init()` configures `PB.4`/`PB.5` at **115384 bps** (8N1, `48 MHz / (16 * (24 + 2))`).
-   - `ADC_Init()` enables the ADC clock (`48 MHz PLL / 24 = 2 MHz` via `CLK->CLKDIV[23:16] = 23`), routes `PA.7` to `ADC7`, disables the digital input path (`PA->OFFD[23]`), sets Input mode (`PA->PMD[15:14] = 00`), and enables `ADC->ADCR` in Single mode.
-   - `main()` checks `WDT->WTCR` `WTRF` (bit `2`) after `UART1_Init()` (printing `[BOOT] WDT reset detected` and clearing the flag if set), creates `xConfigMutex` (`xSemaphoreCreateMutex()`), creates `sensorTask` (priority 1), `commandTask` (priority 2), and `watchdogTask` (priority 1), calls `WDT_Init()`, and starts the FreeRTOS scheduler.
-2. **10 ms Periodic Wakeup (`Timer0` & `TMR0_IRQHandler`):**
-   - `sensorTask` initializes `Timer0` (`48 MHz / (47 + 1) = 1 MHz` tick, `TCMPR = 10000` -> **10 ms** periodic interrupt) and waits on `ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100))` so it still reports its watchdog heartbeat even when paused (`off`) or running at slow `rate <ms>`.
-   - Every 10 ms (or the configured `rate_ms`), `TMR0_IRQHandler()` clears `TIMER0->TISR` and wakes `sensorTask` via `vTaskNotifyGiveFromISR()` + `portYIELD_FROM_ISR()`.
-3. **Sample, Format & Stream (`sensorTask` → `ADC` → `UART1`):**
-   - On wakeup, `sensorTask` locks `xConfigMutex` only to copy `g_cfg` (`{streaming, rate_ms}`) into a local struct, unlocks immediately, and skips ADC/UART if `!streaming`.
-   - When streaming is enabled, `sensorTask` starts a conversion (`ADC->ADCR |= (1 << 11)`), polls `ADC->ADSR[0]` (`ADF`), clears `ADF`, and reads the 12-bit sample from `ADC->ADDR[7] & 0xFFFUL`.
-   - It reads the FreeRTOS tick timestamp (`xTaskGetTickCount()`), increments a 16-bit `seq_id`, formats `seq=<seq_id>,ts=<timestamp>,val=<sample>\r\n`, and transmits it over `UART1` outside the lock for verification with `host/check_telemetry.py`.
-4. **UART1 RX Ring Buffer & Command Task (`UART1_IRQHandler` → `rx_buffer` → `commandTask`):**
-   - `UART1_IRQHandler()` drains `UART1->RBR` while `!(UART1->FSR & (1 << 14))`, pushes bytes into the 64-byte lock-free SPSC ring buffer (`rx_buffer[64]`, `rx_head`, `rx_tail`), and wakes `commandTask` via `vTaskNotifyGiveFromISR()`.
-   - `commandTask` (priority 2) waits up to `100 ms` on `ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100))`, pops bytes with `rx_pop()`, echoes them over `UART1`, reports `WDT_BIT_CMD`, and on `\r`/`\n` updates `g_cfg` under `xConfigMutex`:
-     - `on` / `ON`: enables `g_cfg.streaming = true`
-     - `off` / `OFF`: sets `g_cfg.streaming = false` (pauses ADC conversion + UART telemetry)
-     - `rate <ms>` (`1`–`10000`): updates `g_cfg.rate_ms` and reconfigures `TIMER0->TCMPR = new_rate * 1000UL`
-5. **Watchdog Supervisor (`watchdogTask` & `WDT`):**
+### 1. Boot & Peripheral Init (`main()`)
+- **Clocks & IO:** `48 MHz` PLL (`12 MHz` HXT), `PC.12` LED output, `UART1` @ **115384 bps** (`8N1`), `ADC7` @ `2 MHz` (`PA.7`, single mode).
+- **Reset Cause Check:** Reads `WDT->WTCR` bit `2` (`WTRF`) right after `UART1_Init()`. If set, prints `[BOOT] WDT reset detected` and clears `WTRF`.
+- **Scheduler Launch:** Creates `xConfigMutex`, `sensorTask` (prio `1`), `commandTask` (prio `2`), and `watchdogTask` (prio `1`), arms `WDT_Init()`, and starts FreeRTOS.
+
+### 2. Periodic Sampling (`Timer0` → `sensorTask` → `UART1`)
+- `Timer0` fires every `10 ms` default (`1 MHz` tick, `TCMPR = 10000`) and wakes `sensorTask` via `vTaskNotifyGiveFromISR()`.
+- `sensorTask` waits with a **`100 ms` bounded timeout**, snapshots `g_cfg` under `xConfigMutex`, and reports `WDT_BIT_SENSOR`—even when paused (`off`) or running at slow `rate <ms>`.
+- When `notified > 0` and `streaming == true`, it samples `ADC7` (`12-bit`), timestamps with `xTaskGetTickCount()`, and sends `seq=<seq_id>,ts=<timestamp>,val=<sample>\r\n` outside the lock.
+
+### 3. Command Interface (`UART1_IRQHandler` → `commandTask`)
+- `UART1_IRQHandler()` drains `UART1->RBR` into a 64-byte lock-free SPSC ring buffer (`rx_buffer[64]`) and notifies `commandTask`.
+- `commandTask` (prio `2`) wakes immediately on RX or every **`100 ms`** on timeout, reports `WDT_BIT_CMD`, echoes input, and updates `g_cfg` under `xConfigMutex`:
+  - `on` / `ON` — resume streaming
+  - `off` / `OFF` — pause ADC + UART telemetry
+  - `rate <ms>` (`1`–`10000`) — update `TIMER0->TCMPR = new_rate * 1000UL`
+
+### 4. Watchdog Supervisor (`watchdogTask` → `WDT`)
 
 ![Watchdog Supervisor Architecture](docs/watchdog_architecture.png)
 
-   - `WDT_Init()` enables the **10 kHz LIRC** (`CLK->PWRCON[3]`), selects LIRC for `WDT` (`CLK->CLKSEL1[1:0] = 0b11`), sets a `2^12` clock timeout (**~409.6 ms**, `WTIS = 0b100`) plus an 18-clock reset delay (**~1.8 ms**, `WTRDSEL = 0b10`), and enables `WDT` + system reset (`WTE` | `WTRE`).
-   - `sensorTask` and `commandTask` each call `wdt_report_alive()` to set `WDT_BIT_SENSOR` (`1 << 0`) and `WDT_BIT_CMD` (`1 << 1`) in `g_wdt_heartbeats` under a critical section.
-   - `watchdogTask` wakes every **150 ms**, checks that both bits are set, clears `g_wdt_heartbeats = 0`, and calls `WDT_Kick()`. If either task hangs or deadlocks, `WDT_Kick()` is skipped and the hardware `WDT` resets the Cortex-M0.
+- **Hardware WDT (`WDT_Init()`):** `10 kHz` LIRC (`CLK->PWRCON[3]`), `2^12` timeout (**~409.6 ms**), `18`-clock reset delay (**~1.8 ms**), system reset enabled (`WTE | WTRE`).
+- **Supervisor Loop (`watchdogTask`):** Wakes every **`150 ms`**. Only calls `WDT_Kick()` if both `WDT_BIT_SENSOR` and `WDT_BIT_CMD` are set in `g_wdt_heartbeats`, then clears `g_wdt_heartbeats = 0`.
+- **Fail-Safe:** If either task hangs or deadlocks on `xConfigMutex`, `WDT_Kick()` is withheld and the NUC140 resets cleanly.
 
-### Build & Telemetry Verification
+### 5. Telemetry Verification (120 s Run)
 
 ```sh
 make EXAMPLE=supervised_note_main flash
@@ -82,19 +70,6 @@ python3 host/check_telemetry.py --port /dev/cu.usbserial-1140
 ```
 
 ```text
-Listening on /dev/cu.usbserial-1140 at 115200 baud for 120 s (Ctrl+C to stop early)...
-[ 10.0s] frames=1002 last_seq=7692 dropped=0
-[ 20.0s] frames=2003 last_seq=8693 dropped=0
-[ 30.0s] frames=3004 last_seq=9694 dropped=0
-[ 40.0s] frames=4005 last_seq=10695 dropped=0
-[ 50.0s] frames=5006 last_seq=11696 dropped=0
-[ 60.1s] frames=6007 last_seq=12697 dropped=0
-[ 70.1s] frames=7008 last_seq=13698 dropped=0
-[ 80.1s] frames=8009 last_seq=14699 dropped=0
-[ 90.1s] frames=9010 last_seq=15700 dropped=0
-[100.1s] frames=10011 last_seq=16701 dropped=0
-[110.1s] frames=11012 last_seq=17702 dropped=0
-
 --- Telemetry Continuity Summary ---
 Elapsed time    : 120.0 s
 Frames received : 12001
@@ -108,40 +83,26 @@ RESULT: PASS (zero dropped frames)
 
 ---
 
-## Drivers, Startup & Runtime
+## Drivers, RTOS & Host Tools
 
-- **Scope Driver ([include/scope.h](include/scope.h), [drivers/scope.c](drivers/scope.c)):** Zero-heap oscilloscope probe (`Scope_Init()` for 1 kHz default, `Scope_InitRate(hz)` clamped to `10`–`2000` Hz) using 16-sample ping-pong double buffering on `PA.6` (`ADC6`), `PWMA CH0` (interrupt only; `PA.12` pin output left disabled), `PDMA0`/`PDMA1`, and `UART1` (`PB.4`/`PB.5` @ `115384` bps). Expects a 48 MHz HCLK/PLL clock.
-- **FreeRTOS Config ([include/FreeRTOSConfig.h](include/FreeRTOSConfig.h)):** `configCPU_CLOCK_HZ` = `48000000UL`, `configTICK_RATE_HZ` = `1000`, `configUSE_PREEMPTION` = `1`, `configMAX_PRIORITIES` = `5`, `configMINIMAL_STACK_SIZE` = `64`, `configTOTAL_HEAP_SIZE` = `4096` (`heap_4.c`), `configUSE_MUTEXES` = `1`, `configUSE_MALLOC_FAILED_HOOK` = `1`, `configCHECK_FOR_STACK_OVERFLOW` = `2`, `INCLUDE_vTaskDelay` = `1`, `INCLUDE_xTaskDelayUntil` = `1`, `INCLUDE_uxTaskGetStackHighWaterMark` = `1`.
-- **FreeRTOS Kernel ([rtos/FreeRTOS/](rtos/FreeRTOS/)):** Trimmed to `include/`, kernel sources (`tasks.c`, `list.c`, `queue.c`, `timers.c`, `event_groups.c`, `stream_buffer.c`, `croutine.c`), `portable/GCC/ARM_CM0/`, `portable/MemMang/` (`heap_1.c`–`heap_5.c`), and `LICENSE.md`.
-- **Runtime Helpers ([rtos/freertos_support.c](rtos/freertos_support.c)):** Freestanding `memset`, `memcpy`, `memmove`, and `strlen`, plus weak default `vApplicationStackOverflowHook()` and `vApplicationMallocFailedHook()`.
-- **Startup Support ([startup/startup_support.c](startup/startup_support.c)):** Weak default `ProcessHardFault()` called by the vendor startup's `HardFault_Handler`.
-- **Headers ([include/](include/)):** [bit_ops.h](include/bit_ops.h) (`BIT_SET`, `BIT_CLEAR`, `BIT_TOGGLE`, `BIT_CHECK`), plus minimal freestanding [stdlib.h](include/stdlib.h) and [string.h](include/string.h).
+- **Scope Driver ([include/scope.h](include/scope.h), [drivers/scope.c](drivers/scope.c)):** Zero-heap 16-sample ping-pong `ADC6` + `PWMA CH0` + `PDMA0/1` + `UART1` (`115384` bps) probe (`10`–`2000` Hz, `48 MHz` HCLK).
+- **FreeRTOS ([include/FreeRTOSConfig.h](include/FreeRTOSConfig.h), [rtos/freertos_support.c](rtos/freertos_support.c)):** `1 kHz` tick, preemption on, `5` priorities, `4096 B` heap (`heap_4`), mutexes, stack-overflow (`2`) & malloc-failed hooks, freestanding `string.h` helpers.
+- **Startup ([startup/startup_support.c](startup/startup_support.c)):** Weak default `ProcessHardFault()`.
+- **Host Tooling:** [host/oscilloscope/](host/oscilloscope/) (Web Serial UI), [host/timing_budget.py](host/timing_budget.py) (Cortex-M0 ELF cycle & UART window analyzer), [host/check_telemetry.py](host/check_telemetry.py) (`seq_id` continuity checker).
 
 ---
 
-## Host Tools
-
-- **Web Serial Oscilloscope ([host/oscilloscope/](host/oscilloscope/)):** Browser UI (`index.html`, `app.js`, `style.css`) for viewing `UART1` waveforms. Start with `make scope`. See [host/oscilloscope/README.md](host/oscilloscope/README.md).
-- **Timing Budget Analyzer ([host/timing_budget.py](host/timing_budget.py)):** Static Cortex-M0 ELF function cycle/hotspot analyzer (`--elf`, `--func` / `--list-funcs`) and NUC140 UART/window timing budget planner (`--window-ms`, `--bytes`, `--baud`).
-- **Telemetry Continuity Checker ([host/check_telemetry.py](host/check_telemetry.py)):** Checks `seq_id` continuity on `seq=<seq_id>,ts=<timestamp>,val=<sample>` UART lines at `115200` baud (uses `pyserial` if installed, or POSIX `termios`).
-
----
-
-## Repository Structure
+## Repository Layout
 
 ```text
 .
 ├── Makefile                    # Clang + arm-none-eabi-ld + OpenOCD build/flash rules
-├── LICENSE                     # Project license
-├── include/                    # FreeRTOSConfig.h, scope.h, bit_ops.h, freestanding headers
 ├── docs/                       # Architecture diagrams
-├── drivers/                    # Reusable NUC140 peripheral drivers (scope.c)
+├── drivers/                    # Reusable peripheral drivers (scope.c)
 ├── examples/                   # baremetal_blink.c, oscilloscope.c, supervised_note_main.c
-├── rtos/                       # Trimmed FreeRTOS kernel (ARM_CM0) + freertos_support.c
+├── host/                       # Web Serial scope, timing_budget.py, check_telemetry.py
+├── include/                    # FreeRTOSConfig.h, scope.h, bit_ops.h, freestanding headers
+├── rtos/                       # Trimmed FreeRTOS (ARM_CM0) + freertos_support.c
 ├── startup/                    # startup_support.c
-├── host/
-│   ├── oscilloscope/           # Web Serial Oscilloscope UI + README
-│   ├── timing_budget.py        # Static ELF cycle & UART window budget analyzer
-│   └── check_telemetry.py      # UART telemetry seq_id continuity checker
 └── BSP/NUC100BSP/              # Nuvoton NUC100/NUC140 CMSIS, Device & StdDriver BSP
 ```
